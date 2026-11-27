@@ -19,8 +19,15 @@ use std::{
 
 use dashmap::DashMap;
 use k8s_core::cluster::ClusterHandle;
-use k8s_openapi::api::core::v1::{Pod, Service};
-use kube::{Api, ResourceExt, api::ListParams};
+use k8s_openapi::api::{
+    authorization::v1::{ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec},
+    core::v1::{Pod, Service},
+};
+use kube::{
+    Api, ResourceExt,
+    api::{ListParams, PostParams},
+    client::UpgradeConnectionError,
+};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -319,7 +326,15 @@ async fn pump(
     let target = resolve_target(cluster, &forward.spec).await?;
     let api: Api<Pod> = Api::namespaced(cluster.client.clone(), &forward.spec.namespace);
 
-    let mut pf = api.portforward(&target.pod, &[target.port]).await?;
+    let mut pf = match api.portforward(&target.pod, &[target.port]).await {
+        Ok(pf) => pf,
+        Err(err) if is_forbidden_upgrade(&err) => {
+            return Err(OpsError::other(
+                explain_refusal(cluster, &forward.spec.namespace).await,
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
     let mut upstream = pf
         .take_stream(target.port)
         .ok_or(OpsError::UnknownPort(target.port))?;
@@ -336,6 +351,68 @@ async fn pump(
         *forward.last_error.lock() = Some(message);
     }
     Ok(())
+}
+
+fn is_forbidden_upgrade(err: &kube::Error) -> bool {
+    matches!(
+        err,
+        kube::Error::UpgradeConnection(UpgradeConnectionError::ProtocolSwitch(status))
+            if status.as_u16() == 403
+    )
+}
+
+/// A refused upgrade carries no reason, so ask the apiserver what this account
+/// may do. A WebSocket port-forward is a GET (`get`), and since Kubernetes 1.35
+/// needs `create` too; kubectl's older protocol gets by on `create` alone.
+async fn explain_refusal(cluster: &ClusterHandle, namespace: &str) -> String {
+    let api: Api<SelfSubjectAccessReview> = Api::all(cluster.client.clone());
+    let mut missing = Vec::with_capacity(2);
+    for verb in ["get", "create"] {
+        let review = SelfSubjectAccessReview {
+            spec: SelfSubjectAccessReviewSpec {
+                resource_attributes: Some(ResourceAttributes {
+                    namespace: Some(namespace.to_owned()),
+                    verb: Some(verb.to_owned()),
+                    resource: Some("pods".to_owned()),
+                    subresource: Some("portforward".to_owned()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let allowed = api
+            .create(&PostParams::default(), &review)
+            .await
+            .map(|answer| answer.status.is_some_and(|status| status.allowed));
+        match allowed {
+            Ok(true) => {}
+            Ok(false) => missing.push(verb),
+            Err(err) => {
+                tracing::debug!(%err, "could not check port-forward access");
+                return format!(
+                    "403 Forbidden: port-forward in `{namespace}` needs the `get` and `create` \
+                     verbs on pods/portforward."
+                );
+            }
+        }
+    }
+    refusal_message(namespace, &missing)
+}
+
+fn refusal_message(namespace: &str, missing: &[&str]) -> String {
+    if missing.is_empty() {
+        return format!(
+            "403 Forbidden although RBAC allows pods/portforward in `{namespace}`: a proxy, \
+             auth gateway or admission policy refused the WebSocket connection."
+        );
+    }
+    format!(
+        "403 Forbidden: your account may not `{}` pods/portforward in `{namespace}`. This app \
+         needs both `get` and `create` there (kubectl can work with `create` alone). Ask the \
+         cluster admin to add them to your Role.",
+        missing.join("` or `")
+    )
 }
 
 /// Ports a target exposes, used to prefill the forward dialog.
@@ -417,4 +494,22 @@ pub async fn target_ports(
     out.sort_by_key(|p| p.port);
     out.dedup_by_key(|p| p.port);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refusal_message;
+
+    #[test]
+    fn a_refusal_names_what_is_missing_or_blames_what_is_in_between() {
+        let one = refusal_message("web", &["get"]);
+        assert!(
+            one.contains("may not `get` pods/portforward in `web`"),
+            "{one}"
+        );
+        let both = refusal_message("web", &["get", "create"]);
+        assert!(both.contains("`get` or `create`"), "{both}");
+        let none = refusal_message("web", &[]);
+        assert!(none.contains("RBAC allows"), "{none}");
+    }
 }
