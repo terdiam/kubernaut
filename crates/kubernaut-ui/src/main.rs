@@ -169,6 +169,16 @@ fn main() -> ExitCode {
                             });
                         });
                     });
+                    // The app has one window, so closing it ends the app. Otherwise
+                    // macOS keeps a windowless app in the Dock that a click cannot
+                    // bring back, and other systems keep a process with nothing on
+                    // screen.
+                    cx.on_window_closed(|cx, _| {
+                        if cx.windows().is_empty() {
+                            cx.quit();
+                        }
+                    })
+                    .detach();
                     opened_in_app.set(true);
                     cx.activate(true);
                 }
